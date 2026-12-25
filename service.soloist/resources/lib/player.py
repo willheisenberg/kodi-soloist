@@ -16,6 +16,7 @@ import xbmc
 import xbmcgui
 
 _ACTIVE = ("playing", "buffering")
+_CLOSE_SECONDS = 3  # longest wait for Kodi to close a video
 
 
 class Player(xbmc.Player):
@@ -27,6 +28,8 @@ class Player(xbmc.Player):
         self._status = "idle"
         self._ours = False
         self._starting = False
+        # We stopped a video ourselves; Kodi's callback for it is still to come.
+        self._closed_video = False
         # A client asked for the device to be released and handles Kodi itself.
         self._released = False
         # Kodi's pause/resume callbacks within this window echo our own call.
@@ -94,6 +97,9 @@ class Player(xbmc.Player):
                     # reports the outgoing item stopped, so they park their
                     # queue instead of restarting it.
                     xbmc.executebuiltin(f"NotifyAll({utils.ADDON_ID},soloist_takeover)", True)
+                    self._close_video()
+                    if self._closing.is_set():
+                        return
                     self.play(self._url, self._item)
             elif self._released:
                 # The client stops or replaces the stream itself. Checking
@@ -105,6 +111,26 @@ class Player(xbmc.Player):
                     self._set_kodi_paused(True)
             elif status == "idle" and self._playing_ours():
                 self.stop()
+
+    def _close_video(self):
+        """Stop a running video before our stream replaces it.
+
+        Kodi reuses the open player for our SDP file otherwise: it keeps the
+        last picture and reports video instead of audio, so "back" shows that
+        picture and no visualisation opens. Music is left alone: a stop would
+        close its visualisation.
+        """
+        if not (self.isPlaying() and xbmc.getCondVisibility("Player.HasVideo")):
+            return
+        self._ours = False
+        self._closed_video = True
+        self.stop()
+        deadline = time.monotonic() + _CLOSE_SECONDS
+        while self.isPlaying() and not self._closing.is_set():
+            if time.monotonic() > deadline:
+                utils.log("Kodi did not close the video")
+                return
+            xbmc.sleep(50)
 
     def on_track(self, item):
         if self._closing.is_set():
@@ -136,6 +162,7 @@ class Player(xbmc.Player):
         with self._lock:
             self._starting = False
             if self._playing_ours():
+                self._closed_video = False
                 self._ours = True
                 self.updateInfoTag(self._item)
             else:
@@ -165,6 +192,9 @@ class Player(xbmc.Player):
 
     def _on_ended(self):
         with self._lock:
+            if self._closed_video:
+                self._closed_video = False
+                return
             self._starting = False
             if self._ours and self._status in _ACTIVE:
                 self._send("pause")
